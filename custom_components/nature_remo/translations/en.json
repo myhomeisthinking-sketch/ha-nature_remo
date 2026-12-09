@@ -1,0 +1,57 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Nature Remo",
+        "description": "Enter your Nature Remo access token.",
+        "data": {
+          "access_token": "Access token",
+          "cool_temperature": "Default cooling temperature",
+          "heat_temperature": "Default heating temperature"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate Nature Remo",
+        "description": "The access token was rejected. Enter a new token.",
+        "data": {
+          "access_token": "Access token",
+          "cool_temperature": "Default cooling temperature",
+          "heat_temperature": "Default heating temperature"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to Nature Remo. Check the access token and try again.",
+      "unknown": "Unexpected error"
+    },
+    "abort": {
+      "already_configured": "Nature Remo is already configured",
+      "reauth_successful": "Reauthentication was successful"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Nature Remo polling",
+        "description": "Air conditioners and ECHONET Lite smart meters share the appliance interval; Remo built-in sensors are fetched separately.",
+        "data": {
+          "appliances_interval": "Appliance update interval (seconds, 60-3600)",
+          "sensors_enabled": "Use Remo built-in sensors (temperature, humidity, illuminance)",
+          "echonet_enabled": "Use ECHONET Lite smart meter (Remo E / E Lite)"
+        },
+        "data_description": {
+          "appliances_interval": "How often /1/appliances is fetched. It updates the air conditioners and the ECHONET Lite smart meter together. Operations made in the Nature Remo app or by voice assistants appear at the next fetch; the air conditioner's own remote cannot be detected.",
+          "sensors_enabled": "When off, the Remo sensor entities are removed, the air conditioner's current temperature is not updated, and /1/devices is never requested.",
+          "echonet_enabled": "When off, the smart meter entities are removed. ECHONET Lite values are part of the appliance fetch, so they refresh at the appliance interval."
+        }
+      },
+      "sensors": {
+        "title": "Remo sensors",
+        "description": "Set how often the Remo built-in sensors are fetched.",
+        "data": {
+          "sensors_interval": "Sensor update interval (seconds, 60-3600)"
+        }
+      }
+    }
+  }
+}

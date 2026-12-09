@@ -1,0 +1,57 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Nature Remo",
+        "description": "Nature Remo のアクセストークンを入力してください。",
+        "data": {
+          "access_token": "アクセストークン",
+          "cool_temperature": "冷房の既定温度",
+          "heat_temperature": "暖房の既定温度"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Nature Remo の再認証",
+        "description": "アクセストークンが拒否されました。新しいトークンを入力してください。",
+        "data": {
+          "access_token": "アクセストークン",
+          "cool_temperature": "冷房の既定温度",
+          "heat_temperature": "暖房の既定温度"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Nature Remo に接続できませんでした。アクセストークンを確認して、もう一度お試しください。",
+      "unknown": "予期しないエラー"
+    },
+    "abort": {
+      "already_configured": "Nature Remo はすでに設定されています",
+      "reauth_successful": "再認証が完了しました"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Nature Remo の更新設定",
+        "description": "エアコンと ECHONET Lite(スマートメーター)は家電情報の更新間隔で取得し、Nature Remo 本体センサーは別に取得します。",
+        "data": {
+          "appliances_interval": "家電情報の更新間隔(秒、60〜3600)",
+          "sensors_enabled": "Nature Remo本体センサーを利用する(温度・湿度・照度)",
+          "echonet_enabled": "ECHONET Lite(スマートメーター)を利用する(Remo E / E Lite)"
+        },
+        "data_description": {
+          "appliances_interval": "/1/appliances を取得する間隔です。エアコンと ECHONET Lite(スマートメーター)を同時に更新します。Nature Remo アプリや音声アシスタントなどクラウド経由の操作は次回の取得で反映されます。エアコン本体のリモコン操作は検知できません。",
+          "sensors_enabled": "無効にすると本体センサーのエンティティを削除し、エアコンの現在温度も更新せず、/1/devices へは一切アクセスしません。",
+          "echonet_enabled": "無効にするとスマートメーターのエンティティを削除します。ECHONET Lite の値は家電情報と同じ取得で更新されるため、家電情報の更新間隔に従います。"
+        }
+      },
+      "sensors": {
+        "title": "Nature Remo 本体センサー",
+        "description": "本体センサーを取得する間隔を設定します。",
+        "data": {
+          "sensors_interval": "センサー情報の更新間隔(秒、60〜3600)"
+        }
+      }
+    }
+  }
+}
