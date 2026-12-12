@@ -12,9 +12,11 @@ from .api import NatureRemoAPI
 
 _LOGGER = logging.getLogger(__name__)
 
+type NatureRemoData = dict[str, dict[str, dict[str, Any]]]
 
-class AppliancesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
-    """Polls /1/appliances: air conditioners and ECHONET Lite meters share this one poll."""
+
+class _NatureRemoCoordinator(DataUpdateCoordinator[NatureRemoData]):
+    """Shared set-up of the two polls; each subclass fetches one API."""
 
     def __init__(
         self,
@@ -22,34 +24,37 @@ class AppliancesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         entry: ConfigEntry,
         api: NatureRemoAPI,
         seconds: int,
+        name: str,
     ) -> None:
         super().__init__(
             hass,
             _LOGGER,
             config_entry=entry,
-            name="Nature Remo appliances",
+            name=name,
             update_interval=timedelta(seconds=seconds),
         )
         self._api = api
 
-    async def _async_update_data(self) -> dict[str, dict[str, Any]]:
+
+class AppliancesCoordinator(_NatureRemoCoordinator):
+    """Polls /1/appliances: air conditioners and ECHONET Lite meters share this one poll."""
+
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, api: NatureRemoAPI, seconds: int
+    ) -> None:
+        super().__init__(hass, entry, api, seconds, "Nature Remo appliances")
+
+    async def _async_update_data(self) -> NatureRemoData:
         return await self._api.get_appliances()
 
 
-class DevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
+class DevicesCoordinator(_NatureRemoCoordinator):
     """Polls /1/devices (Remo sensors). Exists only while sensors are enabled."""
 
     def __init__(
         self, hass: HomeAssistant, entry: ConfigEntry, api: NatureRemoAPI, seconds: int
     ) -> None:
-        super().__init__(
-            hass,
-            _LOGGER,
-            config_entry=entry,
-            name="Nature Remo devices",
-            update_interval=timedelta(seconds=seconds),
-        )
-        self._api = api
+        super().__init__(hass, entry, api, seconds, "Nature Remo devices")
 
-    async def _async_update_data(self) -> dict[str, dict[str, Any]]:
+    async def _async_update_data(self) -> NatureRemoData:
         return await self._api.get_devices()

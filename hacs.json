@@ -1,7 +1,5 @@
 {
   "name": "Nature Remo",
-  "zip_release": true,
-  "filename": "ha-nature_remo.zip",
-  "render_readme": true,
-  "homeassistant": "2026.12.1"
+  "homeassistant": "2026.12.2",
+  "render_readme": true
 }

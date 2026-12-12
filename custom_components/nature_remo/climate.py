@@ -1,24 +1,29 @@
 """Support for Nature Remo AC."""
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import quote
 
 from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import ClimateEntityFeature, HVACMode
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from propcache.api import cached_property
 
 from .api import NatureRemoAPI
-from .const import CONF_COOL_TEMP, CONF_HEAT_TEMP, DOMAIN, SIGNAL_SENSORS_CHANGED
-from .coordinator import AppliancesCoordinator
+from .const import (
+    CONF_COOL_TEMP,
+    CONF_HEAT_TEMP,
+    DEFAULT_COOL_TEMP,
+    DEFAULT_HEAT_TEMP,
+    SIGNAL_SENSORS_CHANGED,
+)
+from .coordinator import AppliancesCoordinator, DevicesCoordinator
 from .entity import NatureRemoBase
+from .runtime import NatureRemoConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,37 +56,43 @@ MODE_REMO_TO_HA: dict[str, HVACMode] = {
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: NatureRemoConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the Nature Remo AC."""
     _LOGGER.debug("Setting up climate platform.")
-    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
-    api = hass.data[DOMAIN][entry.entry_id]["api"]
-    config = hass.data[DOMAIN][entry.entry_id]["config"]
-    devices_coordinator = hass.data[DOMAIN][entry.entry_id]["devices_coordinator"]
-    appliances = coordinator.data["appliances"]
+    runtime = entry.runtime_data
     async_add_entities(
         [
-            NatureRemoAC(coordinator, api, appliance, config, devices_coordinator)
-            for appliance in appliances.values()
+            NatureRemoAC(runtime.appliances, runtime.api, appliance, entry.data, runtime.devices)
+            for appliance in runtime.appliances.data["appliances"].values()
             if appliance["type"] == "AC"
         ]
     )
 
 
+def _format_temperature(value: float) -> str:
+    """Format a temperature for the API: a whole number has no decimal point.
+
+    The API rejects "28.0". Values read back from the config entry are floats
+    (the number selector returns one), so they need this as well.
+    """
+    number = float(value)
+    return str(int(number)) if number.is_integer() else str(number)
+
+
 class NatureRemoAC(NatureRemoBase, ClimateEntity):
     """Implementation of a Nature Remo E sensor."""
 
-    _enable_turn_on_off_backwards_compatibility = False
+    _attr_translation_key = "ac"
 
     def __init__(
         self,
         coordinator: AppliancesCoordinator,
         api: NatureRemoAPI,
         appliance: dict[str, Any],
-        config: dict[str, Any],
-        devices_coordinator: DataUpdateCoordinator | None = None,
+        config: Mapping[str, Any],
+        devices_coordinator: DevicesCoordinator | None = None,
     ) -> None:
         super().__init__(coordinator, appliance)
         self._api: NatureRemoAPI = api
@@ -90,8 +101,8 @@ class NatureRemoAC(NatureRemoBase, ClimateEntity):
         self._devices_coordinator = devices_coordinator
         self._devices_unsub: Callable[[], None] | None = None
         self._default_temp: dict[HVACMode, float] = {
-            HVACMode.COOL: config[CONF_COOL_TEMP],
-            HVACMode.HEAT: config[CONF_HEAT_TEMP],
+            HVACMode.COOL: config.get(CONF_COOL_TEMP, DEFAULT_COOL_TEMP),
+            HVACMode.HEAT: config.get(CONF_HEAT_TEMP, DEFAULT_HEAT_TEMP),
         }
         self._modes = appliance["aircon"]["range"]["modes"]
         self._hvac_mode: HVACMode | None = None
@@ -209,11 +220,8 @@ class NatureRemoAC(NatureRemoBase, ClimateEntity):
         target_temp = kwargs.get(ATTR_TEMPERATURE)
         if target_temp is None:
             return
-        if target_temp.is_integer():
-            # has to cast to whole number otherwise API will return an error
-            target_temp = int(target_temp)
         _LOGGER.debug("Set temperature: %s", target_temp)
-        await self._post({"temperature": f"{target_temp}"})
+        await self._post({"temperature": _format_temperature(target_temp)})
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new target hvac mode."""
@@ -227,7 +235,7 @@ class NatureRemoAC(NatureRemoBase, ClimateEntity):
             if last_temp is not None:
                 data["temperature"] = last_temp
             elif self._default_temp.get(hvac_mode):
-                data["temperature"] = self._default_temp[hvac_mode]
+                data["temperature"] = _format_temperature(self._default_temp[hvac_mode])
             await self._post(data)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
@@ -296,8 +304,8 @@ class NatureRemoAC(NatureRemoBase, ClimateEntity):
     @callback
     def _handle_sensors_changed(self) -> None:
         """Sensors were turned on or off: switch coordinator and update the temperature."""
-        runtime = self.hass.data[DOMAIN].get(self.coordinator.config_entry.entry_id)  # type: ignore[union-attr]
-        self._devices_coordinator = runtime["devices_coordinator"] if runtime else None
+        runtime = getattr(self.coordinator.config_entry, "runtime_data", None)
+        self._devices_coordinator = runtime.devices if runtime else None
         self._subscribe_devices()
         self._refresh_current_temperature()
         self.async_write_ha_state()

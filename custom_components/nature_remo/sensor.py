@@ -5,15 +5,20 @@ from typing import Any
 
 from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
 from homeassistant.components.sensor.const import SensorDeviceClass, SensorStateClass
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import LIGHT_LUX, PERCENTAGE, UnitOfEnergy, UnitOfPower, UnitOfTemperature
+from homeassistant.const import (
+    LIGHT_LUX,
+    UnitOfEnergy,
+    UnitOfPower,
+    UnitOfRatio,
+    UnitOfTemperature,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from propcache.api import cached_property
 
-from .const import DOMAIN, SIGNAL_ECHONET_ENABLED, SIGNAL_SENSORS_CHANGED
+from .const import ROOM_SENSOR_KINDS, SIGNAL_ECHONET_ENABLED, SIGNAL_SENSORS_CHANGED
 from .echonet import (
     EPC_CUMULATIVE_CONSUMED_ENERGY,
     EPC_CUMULATIVE_RETURNED_ENERGY,
@@ -23,13 +28,22 @@ from .echonet import (
     parse_echonet_properties,
 )
 from .entity import NatureRemoBase, NatureRemoDeviceBase
+from .runtime import NatureRemoConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
+
+# Device class and unit of each room sensor, by key in the device's "newest_events".
+# The keys are those of ROOM_SENSOR_KINDS, which also names the entity.
+_ROOM_SENSORS: dict[str, tuple[SensorDeviceClass, str]] = {
+    "te": (SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS),
+    "hu": (SensorDeviceClass.HUMIDITY, UnitOfRatio.PERCENTAGE),
+    "il": (SensorDeviceClass.ILLUMINANCE, LIGHT_LUX),
+}
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: NatureRemoConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the Remo room sensors and the ECHONET Lite meter sensors.
@@ -39,20 +53,19 @@ async def async_setup_entry(
     on later, the entry signals and that group is added then.
     """
     _LOGGER.debug("Setting up sensor platform.")
-    runtime = hass.data[DOMAIN][entry.entry_id]
+    runtime = entry.runtime_data
 
     @callback
     def _add_remo_sensors() -> None:
         # Also signalled when the sensors are turned off; the entities are
         # removed through the registry then, so there is nothing to add.
-        devices = hass.data[DOMAIN][entry.entry_id]["devices_coordinator"]
+        devices = runtime.devices
         if devices is not None:
             async_add_entities(_remo_sensor_entities(devices))
 
     @callback
     def _add_echonet_sensors() -> None:
-        appliances = hass.data[DOMAIN][entry.entry_id]["coordinator"]
-        async_add_entities(_echonet_entities(appliances))
+        async_add_entities(_echonet_entities(runtime.appliances))
 
     entry.async_on_unload(
         async_dispatcher_connect(
@@ -65,7 +78,7 @@ async def async_setup_entry(
         )
     )
     _add_remo_sensors()
-    if runtime["echonet_enabled"]:
+    if runtime.echonet_enabled:
         _add_echonet_sensors()
 
 
@@ -87,13 +100,11 @@ def _remo_sensor_entities(coordinator: DataUpdateCoordinator) -> list[SensorEnti
     """Temperature, humidity and illuminance sensors (served by /1/devices)."""
     entities: list[SensorEntity] = []
     for device in coordinator.data["devices"].values():
-        for sensor in device.get("newest_events") or {}:
-            if sensor == "te":
-                entities.append(NatureRemoTemperatureSensor(coordinator, device))
-            elif sensor == "hu":
-                entities.append(NatureRemoHumiditySensor(coordinator, device))
-            elif sensor == "il":
-                entities.append(NatureRemoIlluminanceSensor(coordinator, device))
+        entities.extend(
+            NatureRemoRoomSensor(coordinator, device, event)
+            for event in device.get("newest_events") or {}
+            if event in ROOM_SENSOR_KINDS
+        )
     return entities
 
 
@@ -194,76 +205,37 @@ class NatureRemoCumulativeEnergySensorBase(NatureRemoBase, SensorEntity):
 
 
 class NatureRemoEnergySensor(NatureRemoCumulativeEnergySensorBase):
-    _epc = 224
-    _sensor_type = "Consumed"
+    """Cumulative energy consumed."""
 
-    def __init__(self, coordinator: DataUpdateCoordinator, appliance: dict[str, Any]) -> None:
-        super().__init__(coordinator, appliance)
+    _epc = EPC_CUMULATIVE_CONSUMED_ENERGY
+    _sensor_type = "Consumed"
 
 
 class NatureRemoReturnedEnergySensor(NatureRemoCumulativeEnergySensorBase):
-    _epc = 227
+    """Cumulative energy returned (sold back) to the grid."""
+
+    _epc = EPC_CUMULATIVE_RETURNED_ENERGY
     _sensor_type = "Returned"
 
-    def __init__(self, coordinator: DataUpdateCoordinator, appliance: dict[str, Any]) -> None:
-        super().__init__(coordinator, appliance)
 
+class NatureRemoRoomSensor(NatureRemoDeviceBase, SensorEntity):
+    """Temperature, humidity or illuminance measured by a Remo."""
 
-class NatureRemoTemperatureSensor(NatureRemoDeviceBase, SensorEntity):
-    """Implementation of a Nature Remo sensor."""
-
-    def __init__(self, coordinator: DataUpdateCoordinator, device: dict[str, Any]) -> None:
+    def __init__(
+        self, coordinator: DataUpdateCoordinator, device: dict[str, Any], event: str
+    ) -> None:
         super().__init__(coordinator, device)
-        self._name = self._name.strip() + " Temperature"
-        self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
-        self._attr_device_class = SensorDeviceClass.TEMPERATURE
+        self._event = event
+        self._kind = ROOM_SENSOR_KINDS[event]
+        self._name = f"{self._name.strip()} {self._kind.capitalize()}"
+        self._attr_device_class, self._attr_native_unit_of_measurement = _ROOM_SENSORS[event]
 
     @cached_property
     def unique_id(self) -> str | None:
         """Return a unique ID."""
-        return self._device["id"] + "-temperature"
+        return f"{self._device['id']}-{self._kind}"
 
     @property
     def native_value(self) -> float | None:
         """Return the state of the sensor."""
-        return _device_event_value(self, "te")
-
-
-class NatureRemoHumiditySensor(NatureRemoDeviceBase, SensorEntity):
-    """Implementation of a Nature Remo sensor."""
-
-    def __init__(self, coordinator: DataUpdateCoordinator, device: dict[str, Any]) -> None:
-        super().__init__(coordinator, device)
-        self._name = self._name.strip() + " Humidity"
-        self._attr_native_unit_of_measurement = PERCENTAGE
-        self._attr_device_class = SensorDeviceClass.HUMIDITY
-
-    @cached_property
-    def unique_id(self) -> str | None:
-        """Return a unique ID."""
-        return self._device["id"] + "-humidity"
-
-    @property
-    def native_value(self) -> float | None:
-        """Return the state of the sensor."""
-        return _device_event_value(self, "hu")
-
-
-class NatureRemoIlluminanceSensor(NatureRemoDeviceBase, SensorEntity):
-    """Implementation of a Nature Remo sensor."""
-
-    def __init__(self, coordinator: DataUpdateCoordinator, device: dict[str, Any]) -> None:
-        super().__init__(coordinator, device)
-        self._name = self._name.strip() + " Illuminance"
-        self._attr_native_unit_of_measurement = LIGHT_LUX
-        self._attr_device_class = SensorDeviceClass.ILLUMINANCE
-
-    @cached_property
-    def unique_id(self) -> str | None:
-        """Return a unique ID."""
-        return self._device["id"] + "-illuminance"
-
-    @property
-    def native_value(self) -> float | None:
-        """Return the state of the sensor."""
-        return _device_event_value(self, "il")
+        return _device_event_value(self, self._event)

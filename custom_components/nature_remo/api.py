@@ -5,9 +5,10 @@ import logging
 import math
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
-from aiohttp import ClientError, ClientResponseError, ClientSession
+from aiohttp import ClientError, ClientResponseError, ClientSession, ClientTimeout
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
@@ -15,6 +16,9 @@ from .const import RESOURCE
 
 _LOGGER = logging.getLogger(__name__)
 
+# A request that hangs must not hold a poll (or a command) for the session's
+# default of several minutes.
+_REQUEST_TIMEOUT = ClientTimeout(total=30)
 _GET_ATTEMPTS = 3
 _GET_RETRY_DELAYS = (0.5, 1.0)
 # After an HTTP 429 no request of any kind is sent until the time the API
@@ -25,14 +29,31 @@ _RATE_LIMIT_MAX_PAUSE = 3600.0
 _RATE_LIMIT_RESET_HEADER = "X-Rate-Limit-Reset"
 
 
+@dataclass
+class RateLimitPause:
+    """Rate-limit pause shared by every client that uses the same access token.
+
+    A failed setup is retried by Home Assistant with a brand-new client each
+    time; keeping the pause outside the client stops those retries from
+    sending requests (and hitting HTTP 429 again) while the pause is running.
+    """
+
+    until: float = 0.0  # time.monotonic() until which requests are held back
+
+
 class NatureRemoAPI:
     """Nature Remo API client"""
 
-    def __init__(self, access_token: str, session: ClientSession) -> None:
+    def __init__(
+        self,
+        access_token: str,
+        session: ClientSession,
+        pause: RateLimitPause | None = None,
+    ) -> None:
         """Init API client"""
         self._access_token = access_token
         self._session = session
-        self._paused_until = 0.0  # time.monotonic() until which requests are held back
+        self._pause = pause or RateLimitPause()
 
     async def get_appliances(self) -> dict[str, dict[str, Any]]:
         """Get the appliance list (/1/appliances)."""
@@ -75,7 +96,7 @@ class NatureRemoAPI:
         a UNIX timestamp); during the pause nothing is sent and the call fails
         at once.
         """
-        remaining = self._paused_until - time.monotonic()
+        remaining = self._pause.until - time.monotonic()
         if remaining > 0:
             raise HomeAssistantError(
                 f"Nature Remo API rate limit reached; requests are paused for {remaining:.0f} more seconds"
@@ -88,16 +109,19 @@ class NatureRemoAPI:
                     method,
                     f"{RESOURCE}{path}",
                     headers=headers,
+                    timeout=_REQUEST_TIMEOUT,
+                    # The API never redirects; following one would carry the token along.
+                    allow_redirects=False,
                     **kwargs,
                 ) as response:
                     response.raise_for_status()
                     return await response.json()
-            except ClientError as err:
+            except (ClientError, TimeoutError, ValueError) as err:
                 if isinstance(err, ClientResponseError) and err.status == 401:
                     raise ConfigEntryAuthFailed("Nature Remo rejected the access token") from err
                 if isinstance(err, ClientResponseError) and err.status == 429:
                     pause = _rate_limit_pause(err.headers)
-                    self._paused_until = time.monotonic() + pause
+                    self._pause.until = time.monotonic() + pause
                     _LOGGER.warning(
                         "Nature Remo API rate limit reached (HTTP 429); "
                         "pausing all requests for %.0f seconds",
@@ -108,7 +132,9 @@ class NatureRemoAPI:
                         f"requests paused for {pause:.0f} seconds"
                     ) from err
                 if attempt + 1 >= attempts or not _retryable_get_error(err):
-                    raise HomeAssistantError(f"{method} {path} failed: {err}") from err
+                    raise HomeAssistantError(
+                        f"{method} {path} failed: {str(err) or type(err).__name__}"
+                    ) from err
                 delay = _GET_RETRY_DELAYS[attempt]
                 _LOGGER.debug(
                     "Retrying Nature Remo %s %s in %ss after %s",
@@ -139,8 +165,12 @@ def _rate_limit_pause(headers: Mapping[str, str] | None) -> float:
     return min(remaining + 1.0, _RATE_LIMIT_MAX_PAUSE)
 
 
-def _retryable_get_error(err: ClientError) -> bool:
-    """Return true when a GET failure is worth another attempt."""
+def _retryable_get_error(err: ClientError | TimeoutError | ValueError) -> bool:
+    """Return true when a GET failure is worth another attempt.
+
+    Dropped connections and timeouts are; an HTTP status below 500 and a body
+    that is not valid JSON (ValueError) are not.
+    """
     if isinstance(err, ClientResponseError):
         return err.status >= 500
-    return True
+    return not isinstance(err, ValueError)

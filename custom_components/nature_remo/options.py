@@ -33,7 +33,7 @@ def _interval(value: Any, default: int) -> int:
     """Return an interval in seconds, clamped to the supported range."""
     try:
         seconds = int(float(value))
-    except TypeError, ValueError:
+    except TypeError, ValueError, OverflowError:
         return default
     return max(MIN_INTERVAL, min(MAX_INTERVAL, seconds))
 

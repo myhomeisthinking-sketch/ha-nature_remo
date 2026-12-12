@@ -1,12 +1,12 @@
 """Nature Remo integration."""
 
+import hashlib
 import logging
 from collections.abc import Callable
 from datetime import timedelta
 
 import voluptuous as vol
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ACCESS_TOKEN
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
@@ -15,54 +15,27 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.typing import ConfigType
 
-from .api import NatureRemoAPI
+from .api import NatureRemoAPI, RateLimitPause
 from .const import (
-    CONF_APPLIANCES_INTERVAL,
     CONF_COOL_TEMP,
-    CONF_ECHONET_ENABLED,
     CONF_HEAT_TEMP,
-    CONF_SENSORS_ENABLED,
-    CONF_SENSORS_INTERVAL,
     DEFAULT_COOL_TEMP,
     DEFAULT_HEAT_TEMP,
     DOMAIN,
     LEGACY_ENTITY_DOMAINS,
-    MAX_INTERVAL,
-    MIN_INTERVAL,
     PLATFORMS,
     REMO_SENSOR_SUFFIXES,
     SIGNAL_ECHONET_ENABLED,
     SIGNAL_SENSORS_CHANGED,
 )
 from .coordinator import AppliancesCoordinator, DevicesCoordinator
-from .entity import NatureRemoBase, NatureRemoDeviceBase
 from .options import NatureRemoOptions, get_options
-
-__all__ = [
-    "CONF_APPLIANCES_INTERVAL",
-    "CONF_COOL_TEMP",
-    "CONF_ECHONET_ENABLED",
-    "CONF_HEAT_TEMP",
-    "CONF_SENSORS_ENABLED",
-    "CONF_SENSORS_INTERVAL",
-    "DEFAULT_COOL_TEMP",
-    "DEFAULT_HEAT_TEMP",
-    "DOMAIN",
-    "MAX_INTERVAL",
-    "MIN_INTERVAL",
-    "AppliancesCoordinator",
-    "DevicesCoordinator",
-    "NatureRemoAPI",
-    "NatureRemoBase",
-    "NatureRemoDeviceBase",
-    "NatureRemoOptions",
-    "async_setup",
-    "async_setup_entry",
-    "async_unload_entry",
-    "get_options",
-]
+from .runtime import NatureRemoConfigEntry, NatureRemoRuntime
 
 _LOGGER = logging.getLogger(__name__)
+
+# hass.data key holding the rate-limit pause of each access token.
+_RATE_LIMIT_KEY = f"{DOMAIN}_rate_limit"
 
 CONFIG_SCHEMA = vol.Schema(
     {
@@ -80,8 +53,6 @@ CONFIG_SCHEMA = vol.Schema(
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up Nature Remo component from YAML."""
-    hass.data.setdefault(DOMAIN, {})
-
     if DOMAIN in config:
         hass.async_create_task(
             hass.config_entries.flow.async_init(
@@ -94,12 +65,14 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: NatureRemoConfigEntry) -> bool:
     """Set up Nature Remo from a config entry."""
     _LOGGER.debug("Setting up Nature Remo config entry.")
     access_token = entry.data[CONF_ACCESS_TOKEN]
     options = get_options(entry)
-    api = NatureRemoAPI(access_token, async_get_clientsession(hass))
+    api = NatureRemoAPI(
+        access_token, async_get_clientsession(hass), _rate_limit_pause(hass, access_token)
+    )
 
     appliances = AppliancesCoordinator(hass, entry, api, options.appliances_interval)
     await appliances.async_config_entry_first_refresh()
@@ -115,66 +88,113 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _remove_entities(hass, entry, _is_echonet_sensor)
     _remove_entities(hass, entry, _is_legacy_entity)
 
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
-        "api": api,
-        "coordinator": appliances,
-        "devices_coordinator": devices,
-        "echonet_enabled": options.echonet_enabled,
-        "config": entry.data,
-    }
+    entry.runtime_data = NatureRemoRuntime(
+        api=api,
+        appliances=appliances,
+        devices=devices,
+        echonet_enabled=options.echonet_enabled,
+        data_snapshot=dict(entry.data),
+    )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: NatureRemoConfigEntry) -> bool:
     """Unload a Nature Remo config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        runtime = hass.data[DOMAIN].pop(entry.entry_id)
-        for key in ("coordinator", "devices_coordinator"):
-            if runtime[key] is not None:
-                await runtime[key].async_shutdown()
+        runtime = entry.runtime_data
+        await runtime.appliances.async_shutdown()
+        if runtime.devices is not None:
+            await runtime.devices.async_shutdown()
 
     return unload_ok
 
 
-async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+def _rate_limit_pause(hass: HomeAssistant, access_token: str) -> RateLimitPause:
+    """Return the rate-limit pause shared by every client that uses this token.
+
+    It is kept across setup retries and reloads. It is keyed by a hash so the
+    token itself is not left lying around in hass.data.
+    """
+    key = hashlib.sha256(access_token.encode()).hexdigest()
+    return hass.data.setdefault(_RATE_LIMIT_KEY, {}).setdefault(key, RateLimitPause())
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: NatureRemoConfigEntry) -> None:
     """Apply changed options without reloading the entry.
 
     Only what changed touches the API: enabling the Remo sensors makes the
     first /1/devices request and disabling them stops it. /1/appliances is
     never fetched just because an option changed.
     """
-    runtime = hass.data[DOMAIN][entry.entry_id]
+    runtime = entry.runtime_data
+
+    # The config flow (reauth) only updates the entry and leaves the reload to
+    # this listener; Home Assistant 2026.12 no longer accepts a flow that
+    # reloads an entry that has an update listener. The data is what the entry
+    # was set up with (token, default temperatures), so a change needs a reload.
+    if dict(entry.data) != runtime.data_snapshot:
+        hass.config_entries.async_schedule_reload(entry.entry_id)
+        return
+
     options = get_options(entry)
-    api = runtime["api"]
 
     # Takes effect when the next poll is scheduled.
-    runtime["coordinator"].update_interval = timedelta(seconds=options.appliances_interval)
+    runtime.appliances.update_interval = timedelta(seconds=options.appliances_interval)
 
-    devices: DevicesCoordinator | None = runtime["devices_coordinator"]
+    if not await _async_apply_sensors_option(hass, entry, runtime, options):
+        return
+    _apply_echonet_option(hass, entry, runtime, options)
+
+
+async def _async_apply_sensors_option(
+    hass: HomeAssistant,
+    entry: NatureRemoConfigEntry,
+    runtime: NatureRemoRuntime,
+    options: NatureRemoOptions,
+) -> bool:
+    """Switch the Remo sensors on or off. Return False when a reload was scheduled."""
+    devices = runtime.devices
     if options.sensors_enabled and devices is None:
-        devices = DevicesCoordinator(hass, entry, api, options.sensors_interval)
+        devices = DevicesCoordinator(hass, entry, runtime.api, options.sensors_interval)
         await devices.async_refresh()  # first access; entities add themselves below
-        runtime["devices_coordinator"] = devices
+        if not devices.last_update_success:
+            # Without data there is nothing to add, and a coordinator nobody
+            # listens to never polls again. Let the setup's own retry (which also
+            # honours a rate-limit pause) bring the sensors up.
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+            return False
+        runtime.devices = devices
         async_dispatcher_send(hass, SIGNAL_SENSORS_CHANGED.format(entry.entry_id))
     elif not options.sensors_enabled and devices is not None:
-        runtime["devices_coordinator"] = None
+        runtime.devices = None
         await devices.async_shutdown()
         _remove_entities(hass, entry, _is_remo_sensor)
         async_dispatcher_send(hass, SIGNAL_SENSORS_CHANGED.format(entry.entry_id))
     elif devices is not None:
         devices.update_interval = timedelta(seconds=options.sensors_interval)
+    return True
 
-    # ECHONET Lite values ride on the appliance poll, so switching it on or off
-    # only adds or removes entities; it never causes a request of its own.
-    if options.echonet_enabled and not runtime["echonet_enabled"]:
-        runtime["echonet_enabled"] = True
+
+def _apply_echonet_option(
+    hass: HomeAssistant,
+    entry: NatureRemoConfigEntry,
+    runtime: NatureRemoRuntime,
+    options: NatureRemoOptions,
+) -> None:
+    """Switch the ECHONET Lite sensors on or off.
+
+    Their values ride on the appliance poll, so this only adds or removes
+    entities; it never causes a request of its own.
+    """
+    if options.echonet_enabled and not runtime.echonet_enabled:
+        runtime.echonet_enabled = True
         async_dispatcher_send(hass, SIGNAL_ECHONET_ENABLED.format(entry.entry_id))
-    elif not options.echonet_enabled and runtime["echonet_enabled"]:
-        runtime["echonet_enabled"] = False
+    elif not options.echonet_enabled and runtime.echonet_enabled:
+        runtime.echonet_enabled = False
         _remove_entities(hass, entry, _is_echonet_sensor)
 
 
@@ -197,7 +217,9 @@ def _is_legacy_entity(registry_entry: er.RegistryEntry) -> bool:
 
 @callback
 def _remove_entities(
-    hass: HomeAssistant, entry: ConfigEntry, matches: Callable[[er.RegistryEntry], bool]
+    hass: HomeAssistant,
+    entry: NatureRemoConfigEntry,
+    matches: Callable[[er.RegistryEntry], bool],
 ) -> None:
     """Delete this entry's registry entries that match."""
     registry = er.async_get(hass)

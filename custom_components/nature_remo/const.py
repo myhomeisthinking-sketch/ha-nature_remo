@@ -30,4 +30,7 @@ MAX_INTERVAL = 3600
 SIGNAL_SENSORS_CHANGED = f"{DOMAIN}_sensors_changed_{{}}"
 SIGNAL_ECHONET_ENABLED = f"{DOMAIN}_echonet_enabled_{{}}"
 
-REMO_SENSOR_SUFFIXES = ("-temperature", "-humidity", "-illuminance")
+# Room sensors served by /1/devices: key in "newest_events" -> name. The name is
+# also the suffix of the entity's unique id (device id + "-" + name).
+ROOM_SENSOR_KINDS = {"te": "temperature", "hu": "humidity", "il": "illuminance"}
+REMO_SENSOR_SUFFIXES = tuple(f"-{kind}" for kind in ROOM_SENSOR_KINDS.values())

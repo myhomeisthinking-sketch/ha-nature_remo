@@ -8,5 +8,5 @@
   "documentation": "https://github.com/myhomeisthinking-sketch/ha-nature_remo",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/myhomeisthinking-sketch/ha-nature_remo/issues",
-  "version": "0.1.0"
+  "version": "0.2.0"
 }
